@@ -89,6 +89,8 @@ export function TestDetail(): JSX.Element {
 
     setStep('converting')
     try {
+      const arrayBuffer = await file.arrayBuffer()
+
       const inputHandle = await getDirectoryHandle('dir_handle_inputDir')
       const outputHandle = await getDirectoryHandle('dir_handle_outputDir')
       const templatesHandle = await getDirectoryHandle('dir_handle_templatesDir')
@@ -97,9 +99,6 @@ export function TestDetail(): JSX.Element {
         throw new Error('Please select all directories in Settings first.')
       }
 
-      // Read the PDF into memory FIRST, before clearing any directories.
-      // This prevents the PDF from crashing the app if the user stored it inside the input folder.
-      const arrayBuffer = await file.arrayBuffer()
       const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
       const numPages = pdf.numPages
       setPagesCount(numPages)
@@ -174,15 +173,18 @@ export function TestDetail(): JSX.Element {
       if (!(await verifyPermission(outputHandle, false))) throw new Error('Permission denied to read output folder.')
       if (!(await verifyPermission(inputHandle, true))) throw new Error('Permission denied to write to input folder.')
 
-      // Find Results.csv. First try specifically in the 'Results' folder.
       let resultsFile: File | null = null
       try {
         const resultsDir = await outputHandle.getDirectoryHandle('Results')
-        const resultsFileHandle = await resultsDir.getFileHandle('Results.csv')
-        resultsFile = await resultsFileHandle.getFile()
+        // @ts-expect-error values() async iterator
+        for await (const entry of resultsDir.values()) {
+          if (entry.kind === 'file' && entry.name.endsWith('.csv') && entry.name.startsWith('Results')) {
+            resultsFile = await (entry as FileSystemFileHandle).getFile()
+            break
+          }
+        }
       } catch (e) {
-        // Fallback: search all CSVs
-        resultsFile = await readFirstCsvFile(outputHandle)
+        console.warn("Could not find Results directory or CSV", e)
       }
 
       if (!resultsFile) {
@@ -209,7 +211,7 @@ export function TestDetail(): JSX.Element {
           // We must filter out internal tracking columns from the Results.
           const ignoredKeys = ['file_id', 'input_path', 'output_path', 'score', 'image_name', 'Roll_no']
           const csvData = Object.entries(page1Row)
-            .filter(([key, _]) => !ignoredKeys.includes(key))
+            .filter(([key, value]) => !ignoredKeys.includes(key) && value !== '' && value !== null && value !== undefined)
             .map(([key, value]) => [key, value])
 
           // Generate CSV string without headers
@@ -239,8 +241,21 @@ export function TestDetail(): JSX.Element {
       if (!outputHandle) throw new Error('No output folder selected in Settings.')
       if (!(await verifyPermission(outputHandle, false))) throw new Error('Permission denied to read output folder.')
       
-      const file = await readFirstCsvFile(outputHandle)
-      if (!file) throw new Error('No CSV file found in output directory.')
+      let file: File | null = null;
+      try {
+        const resultsDir = await outputHandle.getDirectoryHandle('Results')
+        // @ts-expect-error values() async iterator
+        for await (const entry of resultsDir.values()) {
+          if (entry.kind === 'file' && entry.name.endsWith('.csv') && entry.name.startsWith('Results')) {
+            file = await (entry as FileSystemFileHandle).getFile()
+            break
+          }
+        }
+      } catch (e) {
+        console.warn("Could not find Results directory or CSV", e)
+      }
+
+      if (!file) throw new Error('No Results CSV file found in output/Results directory.')
       
       Papa.parse<Record<string, string | number>>(file, {
         header: true,
@@ -340,6 +355,13 @@ export function TestDetail(): JSX.Element {
       </div>
 
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-6 mb-6">
+        <input
+          type="file"
+          accept="application/pdf"
+          className="hidden"
+          ref={fileInputRef}
+          onChange={handleFileSelect}
+        />
         {/* Step 1: Upload PDF */}
         {step === 'upload' && (
           <div className="text-center py-12">
@@ -350,13 +372,6 @@ export function TestDetail(): JSX.Element {
             >
               Select PDF File
             </button>
-            <input
-              type="file"
-              accept="application/pdf"
-              className="hidden"
-              ref={fileInputRef}
-              onChange={handleFileSelect}
-            />
           </div>
         )}
 
