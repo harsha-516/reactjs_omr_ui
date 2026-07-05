@@ -38,10 +38,15 @@ export async function clearDirectory(dirHandle: FileSystemDirectoryHandle): Prom
 
 export async function copyDirectoryContents(
   src: FileSystemDirectoryHandle,
-  dest: FileSystemDirectoryHandle
+  dest: FileSystemDirectoryHandle,
+  ignoreNames: string[] = []
 ): Promise<void> {
   // @ts-expect-error values() async iterator
   for await (const entry of src.values()) {
+    if (ignoreNames.includes(entry.name)) {
+      continue
+    }
+
     if (entry.kind === 'file') {
       const fileHandle = entry as FileSystemFileHandle
       const file = await fileHandle.getFile()
@@ -52,7 +57,7 @@ export async function copyDirectoryContents(
     } else if (entry.kind === 'directory') {
       const dirHandle = entry as FileSystemDirectoryHandle
       const newDirHandle = await dest.getDirectoryHandle(entry.name, { create: true })
-      await copyDirectoryContents(dirHandle, newDirHandle)
+      await copyDirectoryContents(dirHandle, newDirHandle, ignoreNames)
     }
   }
 }

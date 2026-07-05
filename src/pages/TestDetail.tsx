@@ -97,24 +97,33 @@ export function TestDetail(): JSX.Element {
         throw new Error('Please select all directories in Settings first.')
       }
 
+      // Read the PDF into memory FIRST, before clearing any directories.
+      // This prevents the PDF from crashing the app if the user stored it inside the input folder.
+      const arrayBuffer = await file.arrayBuffer()
+      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
+      const numPages = pdf.numPages
+      setPagesCount(numPages)
+
       // Clear directories
       await clearDirectory(inputHandle)
       await clearDirectory(outputHandle)
 
       // Copy template files to input dir
       if (test.templateFolder) {
-        try {
-          const specificTemplateHandle = await templatesHandle.getDirectoryHandle(test.templateFolder)
-          await copyDirectoryContents(specificTemplateHandle, inputHandle)
-        } catch (err) {
-          console.warn("Template folder not found or could not copy:", err)
-        }
+        const specificTemplateHandle = await templatesHandle.getDirectoryHandle(test.templateFolder)
+        await copyDirectoryContents(specificTemplateHandle, inputHandle, ['input', 'output'])
       }
 
-      const arrayBuffer = await file.arrayBuffer()
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
-      const numPages = pdf.numPages
-      setPagesCount(numPages)
+      // Ensure a dummy answer_key.csv exists so the Python script doesn't crash on validation
+      // when the user is trying to run the two-step answer key generation workflow.
+      try {
+        await inputHandle.getFileHandle('answer_key.csv')
+      } catch (e) {
+        const dummyKeyHandle = await inputHandle.getFileHandle('answer_key.csv', { create: true })
+        const writable = await dummyKeyHandle.createWritable()
+        await writable.write("") 
+        await writable.close()
+      }
 
       for (let i = 1; i <= numPages; i++) {
         const page = await pdf.getPage(i)
@@ -157,6 +166,73 @@ export function TestDetail(): JSX.Element {
     setTimeout(() => setCopied(false), 2000)
   }
 
+  async function handleGenerateAnswerKey(): Promise<void> {
+    try {
+      const outputHandle = await getDirectoryHandle('dir_handle_outputDir')
+      const inputHandle = await getDirectoryHandle('dir_handle_inputDir')
+      if (!outputHandle || !inputHandle) throw new Error('Folders not configured.')
+      if (!(await verifyPermission(outputHandle, false))) throw new Error('Permission denied to read output folder.')
+      if (!(await verifyPermission(inputHandle, true))) throw new Error('Permission denied to write to input folder.')
+
+      // Find Results.csv. First try specifically in the 'Results' folder.
+      let resultsFile: File | null = null
+      try {
+        const resultsDir = await outputHandle.getDirectoryHandle('Results')
+        const resultsFileHandle = await resultsDir.getFileHandle('Results.csv')
+        resultsFile = await resultsFileHandle.getFile()
+      } catch (e) {
+        // Fallback: search all CSVs
+        resultsFile = await readFirstCsvFile(outputHandle)
+      }
+
+      if (!resultsFile) {
+        throw new Error('Results.csv not found. Did you run the Python script yet?')
+      }
+
+      Papa.parse<Record<string, string | number>>(resultsFile, {
+        header: true,
+        skipEmptyLines: true,
+        complete: async (results) => {
+          // Find the row corresponding to page_1
+          const page1Row = results.data.find((row) => {
+            return Object.values(row).some(
+              (val) => typeof val === 'string' && val.includes('page_1')
+            )
+          })
+
+          if (!page1Row) {
+            addToast('Could not find data for page_1 in the python results.', 'error')
+            return
+          }
+
+          // OMRChecker expects a 2-column CSV (question, answer) with NO headers.
+          // We must filter out internal tracking columns from the Results.
+          const ignoredKeys = ['file_id', 'input_path', 'output_path', 'score', 'image_name', 'Roll_no']
+          const csvData = Object.entries(page1Row)
+            .filter(([key, _]) => !ignoredKeys.includes(key))
+            .map(([key, value]) => [key, value])
+
+          // Generate CSV string without headers
+          const csvString = Papa.unparse(csvData, { header: false })
+
+          // Write to answer_key.csv in the INPUT directory
+          const fileHandle = await inputHandle.getFileHandle('answer_key.csv', { create: true })
+          const writable = await fileHandle.createWritable()
+          await writable.write(csvString)
+          await writable.close()
+
+          addToast('Answer key successfully created! Please re-run the Python command.', 'success')
+        },
+        error: (err: Error) => {
+          addToast('Error reading Python results: ' + err.message, 'error')
+        }
+      })
+    } catch (err: unknown) {
+      console.error(err)
+      addToast('Error generating answer key: ' + (err instanceof Error ? err.message : String(err)), 'error')
+    }
+  }
+
   async function handleReadCsv(): Promise<void> {
     try {
       const outputHandle = await getDirectoryHandle('dir_handle_outputDir')
@@ -170,7 +246,53 @@ export function TestDetail(): JSX.Element {
         header: true,
         skipEmptyLines: true,
         complete: async (results) => {
-          const rows = results.data
+          let rows = results.data
+
+          // Deduplicate rows: OMRChecker appends to the CSV, so we only want the latest (last) entry for each file
+          const rowMap = new Map<string, Record<string, string | number>>()
+          for (const row of rows) {
+            const fileId = String(row.file_id || row.image_name || '')
+            if (fileId) {
+              rowMap.set(fileId, row)
+            }
+          }
+          rows = Array.from(rowMap.values())
+
+          // Separate the answer key row (page_1) from student rows
+          const isPage1 = (row: Record<string, string | number>) => 
+            Object.values(row).some(val => typeof val === 'string' && val.includes('page_1.png'))
+          
+          const keyRows = rows.filter(isPage1)
+          const studentRows = rows.filter(row => !isPage1(row))
+          
+          // Sort student rows by score descending
+          studentRows.sort((a, b) => {
+            const scoreA = parseFloat(String(a.score)) || 0
+            const scoreB = parseFloat(String(b.score)) || 0
+            return scoreB - scoreA
+          })
+          
+          // Assign ranks
+          let currentRank = 1
+          let previousScore: number | null = null
+          let rankCounter = 1
+
+          const rankedStudentRows = studentRows.map((row) => {
+            const currentScore = parseFloat(String(row.score)) || 0
+            if (previousScore !== currentScore) {
+              currentRank = rankCounter
+            }
+            previousScore = currentScore
+            rankCounter++
+            
+            return { Rank: currentRank, ...row }
+          })
+          
+          const rankedKeyRows = keyRows.map(row => ({ Rank: 'Key', ...row }))
+          
+          // Combine back, with keys at the top
+          rows = [...rankedKeyRows, ...rankedStudentRows]
+
           setCsvData(rows)
           await updateTest(user.uid, id!, { csvData: rows, status: 'completed' })
           setStep('complete')
@@ -184,6 +306,20 @@ export function TestDetail(): JSX.Element {
       console.error(err)
       addToast('Error reading CSV: ' + (err instanceof Error ? err.message : String(err)), 'error')
     }
+  }
+
+  const handleDownloadCsv = () => {
+    if (csvData.length === 0) return
+    const csvString = Papa.unparse(csvData)
+    const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', `results_${test?.name || 'test'}.csv`)
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
   }
 
   if (loading || !test)
@@ -266,13 +402,28 @@ export function TestDetail(): JSX.Element {
 
             <div className="text-center pt-4 border-t border-gray-100">
               <p className="text-sm text-gray-600 mb-3">
-                After running the command, click below to read the generated CSV automatically:
+                Need an Answer Key? Generate it from Page 1's raw results:
+              </p>
+              <button
+                onClick={handleGenerateAnswerKey}
+                className="px-6 py-2 bg-amber-500 text-white rounded-lg font-medium hover:bg-amber-600"
+              >
+                1. Generate Answer Key (Requires running python first)
+              </button>
+              <p className="text-xs text-amber-600 mt-2">
+                Run the Python command, click this button to fix the answer key, then run Python again.
+              </p>
+            </div>
+
+            <div className="text-center pt-4 border-t border-gray-100 mt-4">
+              <p className="text-sm text-gray-600 mb-3">
+                After final grading, read the output CSV:
               </p>
               <button
                 onClick={handleReadCsv}
                 className="px-6 py-3 bg-emerald-600 text-white rounded-lg font-medium hover:bg-emerald-700"
               >
-                Read Results from Output Folder
+                2. Read Final Results from Output Folder
               </button>
             </div>
           </div>
@@ -283,8 +434,16 @@ export function TestDetail(): JSX.Element {
           <div>
             <div className="flex justify-between items-center mb-4">
               <h3 className="text-lg font-medium text-gray-800">Results ({csvData.length} rows)</h3>
-              <div className="bg-green-50 px-3 py-1 rounded-full text-green-700 text-sm font-medium">
-                Saved to Local Storage
+              <div className="flex items-center gap-4">
+                <button
+                  onClick={handleDownloadCsv}
+                  className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700"
+                >
+                  Download CSV
+                </button>
+                <div className="bg-green-50 px-3 py-1 rounded-full text-green-700 text-sm font-medium">
+                  Saved to Local Storage
+                </div>
               </div>
             </div>
 
