@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, JSX, useCallback } from 'react'
+import { useState, useEffect, useRef, JSX, useCallback, useMemo } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
@@ -103,9 +103,9 @@ export function TestDetail(): JSX.Element {
       const numPages = pdf.numPages
       setPagesCount(numPages)
 
-      // Clear directories
-      await clearDirectory(inputHandle)
-      await clearDirectory(outputHandle)
+      // Removed clearDirectory to keep previous tests' files
+      // await clearDirectory(inputHandle)
+      // await clearDirectory(outputHandle)
 
       // Copy template files to input dir
       if (test.templateFolder) {
@@ -136,7 +136,8 @@ export function TestDetail(): JSX.Element {
         // @ts-expect-error pdfjs-dist types mismatch with canvasContext
         await page.render({ canvasContext: context, viewport }).promise
         const base64Data = canvas.toDataURL('image/png')
-        await saveBase64ToImage(inputHandle, `page_${i}.png`, base64Data)
+        const safeTestName = test.name.replace(/[^a-zA-Z0-9_-]/g, '_')
+        await saveBase64ToImage(inputHandle, `${safeTestName}_page_${i}.png`, base64Data)
       }
 
       await updateTest(user.uid, id!, { pdfPages: numPages })
@@ -196,9 +197,11 @@ export function TestDetail(): JSX.Element {
         skipEmptyLines: true,
         complete: async (results) => {
           // Find the row corresponding to page_1
+          // Find the row corresponding to page_1 for this specific test
+          const safeTestName = test.name.replace(/[^a-zA-Z0-9_-]/g, '_')
           const page1Row = results.data.find((row) => {
             return Object.values(row).some(
-              (val) => typeof val === 'string' && val.includes('page_1')
+              (val) => typeof val === 'string' && val.includes(`${safeTestName}_page_1`)
             )
           })
 
@@ -222,6 +225,9 @@ export function TestDetail(): JSX.Element {
           const writable = await fileHandle.createWritable()
           await writable.write(csvString)
           await writable.close()
+          
+          // Removed clearDirectory(outputHandle) to keep old results.
+          // The duplicates will be removed in handleReadCsv physically.
 
           addToast('Answer key successfully created! Please re-run the Python command.', 'success')
         },
@@ -239,15 +245,17 @@ export function TestDetail(): JSX.Element {
     try {
       const outputHandle = await getDirectoryHandle('dir_handle_outputDir')
       if (!outputHandle) throw new Error('No output folder selected in Settings.')
-      if (!(await verifyPermission(outputHandle, false))) throw new Error('Permission denied to read output folder.')
+      if (!(await verifyPermission(outputHandle, true))) throw new Error('Permission denied to read/write output folder.')
       
       let file: File | null = null;
+      let csvFileHandle: FileSystemFileHandle | null = null;
       try {
         const resultsDir = await outputHandle.getDirectoryHandle('Results')
         // @ts-expect-error values() async iterator
         for await (const entry of resultsDir.values()) {
           if (entry.kind === 'file' && entry.name.endsWith('.csv') && entry.name.startsWith('Results')) {
-            file = await (entry as FileSystemFileHandle).getFile()
+            csvFileHandle = entry as FileSystemFileHandle
+            file = await csvFileHandle.getFile()
             break
           }
         }
@@ -262,12 +270,13 @@ export function TestDetail(): JSX.Element {
         skipEmptyLines: true,
         complete: async (results) => {
           let rows = results.data
+          const safeTestName = test.name.replace(/[^a-zA-Z0-9_-]/g, '_')
 
-          // Deduplicate rows: OMRChecker appends to the CSV, so we only want the latest (last) entry for each file
+          // Deduplicate rows AND filter for current test only
           const rowMap = new Map<string, Record<string, string | number>>()
           for (const row of rows) {
             const fileId = String(row.file_id || row.image_name || '')
-            if (fileId) {
+            if (fileId && fileId.includes(`${safeTestName}_page_`)) {
               rowMap.set(fileId, row)
             }
           }
@@ -275,7 +284,7 @@ export function TestDetail(): JSX.Element {
 
           // Separate the answer key row (page_1) from student rows
           const isPage1 = (row: Record<string, string | number>) => 
-            Object.values(row).some(val => typeof val === 'string' && val.includes('page_1.png'))
+            Object.values(row).some(val => typeof val === 'string' && val.includes(`${safeTestName}_page_1.png`))
           
           const keyRows = rows.filter(isPage1)
           const studentRows = rows.filter(row => !isPage1(row))
@@ -308,6 +317,23 @@ export function TestDetail(): JSX.Element {
           // Combine back, with keys at the top
           rows = [...rankedKeyRows, ...rankedStudentRows]
 
+          // Write the deduplicated rows to [test-name]_result.csv physically
+          const csvString = Papa.unparse(rows)
+          const newFileHandle = await outputHandle.getFileHandle(`${safeTestName}_result.csv`, { create: true })
+          const writable = await newFileHandle.createWritable()
+          await writable.write(csvString)
+          await writable.close()
+
+          // Delete the original Results.csv so it doesn't cause duplicates in future runs
+          if (csvFileHandle) {
+            try {
+              const resultsDir = await outputHandle.getDirectoryHandle('Results')
+              await resultsDir.removeEntry(csvFileHandle.name)
+            } catch (e) {
+              console.warn("Could not delete original Results.csv", e)
+            }
+          }
+
           setCsvData(rows)
           await updateTest(user.uid, id!, { csvData: rows, status: 'completed' })
           setStep('complete')
@@ -336,6 +362,23 @@ export function TestDetail(): JSX.Element {
     document.body.removeChild(link)
     URL.revokeObjectURL(url)
   }
+
+  const columns = useMemo(() => {
+    if (!csvData || csvData.length === 0) return []
+    const keys = Object.keys(csvData[0])
+    const priority = ['Rank', 'file_id', 'image_name', 'score', 'Roll_no']
+    return keys.sort((a, b) => {
+      const idxA = priority.indexOf(a)
+      const idxB = priority.indexOf(b)
+      if (idxA !== -1 && idxB !== -1) return idxA - idxB
+      if (idxA !== -1) return -1
+      if (idxB !== -1) return 1
+      const qA = a.match(/^q(\d+)$/i)
+      const qB = b.match(/^q(\d+)$/i)
+      if (qA && qB) return parseInt(qA[1], 10) - parseInt(qB[1], 10)
+      return a.localeCompare(b)
+    })
+  }, [csvData])
 
   if (loading || !test)
     return <div className="flex items-center justify-center py-20 text-gray-500">Loading...</div>
@@ -466,20 +509,19 @@ export function TestDetail(): JSX.Element {
               <table className="w-full text-sm text-left">
                 <thead className="bg-gray-50 sticky top-0">
                   <tr>
-                    {csvData.length > 0 &&
-                      Object.keys(csvData[0]).map((k) => (
-                        <th key={k} className="px-4 py-2 font-medium text-gray-600">
-                          {k}
-                        </th>
-                      ))}
+                    {columns.map((k) => (
+                      <th key={k} className="px-4 py-2 font-medium text-gray-600">
+                        {k}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {csvData.map((row, i) => (
                     <tr key={i} className="hover:bg-gray-50">
-                      {Object.values(row).map((val, j) => (
+                      {columns.map((k, j) => (
                         <td key={j} className="px-4 py-2">
-                          {val}
+                          {row[k]}
                         </td>
                       ))}
                     </tr>
