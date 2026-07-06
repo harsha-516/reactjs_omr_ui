@@ -27,6 +27,8 @@ export function TestDetail(): JSX.Element {
   const [csvData, setCsvData] = useState<Record<string, string | number>[]>([])
   const [pythonCmd, setPythonCmd] = useState<string>('')
   const [copied, setCopied] = useState(false)
+  const [isPushing, setIsPushing] = useState(false)
+  const [hasPushed, setHasPushed] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -39,7 +41,15 @@ export function TestDetail(): JSX.Element {
       setSettings(settingsData)
       if (testData?.status === 'completed' && testData.csvData) {
         setCsvData(testData.csvData)
+        setHasPushed(true)
         setStep('complete')
+      } else if (testData?.pdfPages && testData.pdfPages > 0) {
+        setPagesCount(testData.pdfPages)
+        const cmd = settingsData?.pythonCommand
+          ?.replace('[--inputDir]', `"${testData.inputDir}"`)
+          ?.replace('[--outputDir]', `"${testData.outputDir}"`) || ''
+        setPythonCmd(cmd)
+        setStep('running')
       }
     } catch (err) {
       console.error(err)
@@ -103,9 +113,9 @@ export function TestDetail(): JSX.Element {
       const numPages = pdf.numPages
       setPagesCount(numPages)
 
-      // Removed clearDirectory to keep previous tests' files
-      // await clearDirectory(inputHandle)
-      // await clearDirectory(outputHandle)
+      // Clear input and output directories for fresh run
+      await clearDirectory(inputHandle)
+      await clearDirectory(outputHandle)
 
       // Copy template files to input dir
       if (test.templateFolder) {
@@ -319,7 +329,8 @@ export function TestDetail(): JSX.Element {
 
           // Write the deduplicated rows to [test-name]_result.csv physically
           const csvString = Papa.unparse(rows)
-          const newFileHandle = await outputHandle.getFileHandle(`${safeTestName}_result.csv`, { create: true })
+          const resultsDir = await outputHandle.getDirectoryHandle('Results', { create: true })
+          const newFileHandle = await resultsDir.getFileHandle(`${safeTestName}_result.csv`, { create: true })
           const writable = await newFileHandle.createWritable()
           await writable.write(csvString)
           await writable.close()
@@ -335,7 +346,7 @@ export function TestDetail(): JSX.Element {
           }
 
           setCsvData(rows)
-          await updateTest(user.uid, id!, { csvData: rows, status: 'completed' })
+          setHasPushed(false)
           setStep('complete')
           addToast(`CSV loaded automatically: ${rows.length} rows`, 'success')
         },
@@ -361,6 +372,21 @@ export function TestDetail(): JSX.Element {
     link.click()
     document.body.removeChild(link)
     URL.revokeObjectURL(url)
+  }
+
+  const handlePushToFirestore = async () => {
+    if (!user || !id || csvData.length === 0) return
+    setIsPushing(true)
+    try {
+      await updateTest(user.uid, id, { csvData: csvData, status: 'completed' })
+      setHasPushed(true)
+      addToast('Data successfully pushed to Firestore!', 'success')
+    } catch (err: unknown) {
+      console.error(err)
+      addToast('Error pushing to Firestore: ' + (err instanceof Error ? err.message : String(err)), 'error')
+    } finally {
+      setIsPushing(false)
+    }
   }
 
   const columns = useMemo(() => {
@@ -499,9 +525,19 @@ export function TestDetail(): JSX.Element {
                 >
                   Download CSV
                 </button>
-                <div className="bg-green-50 px-3 py-1 rounded-full text-green-700 text-sm font-medium">
-                  Saved to Local Storage
-                </div>
+                {!hasPushed ? (
+                  <button
+                    onClick={handlePushToFirestore}
+                    disabled={isPushing}
+                    className={`px-4 py-2 text-white rounded-lg text-sm font-medium ${isPushing ? 'bg-gray-400' : 'bg-green-600 hover:bg-green-700'}`}
+                  >
+                    {isPushing ? 'Pushing...' : 'Push to Firestore'}
+                  </button>
+                ) : (
+                  <div className="bg-green-50 px-3 py-1 rounded-full text-green-700 text-sm font-medium">
+                    Saved to Firestore
+                  </div>
+                )}
               </div>
             </div>
 
