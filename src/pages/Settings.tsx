@@ -14,7 +14,7 @@ export function Settings(): JSX.Element {
     inputDir: '',
     outputDir: '',
     templatesDir: '',
-    pythonCommand: 'python3 main.py',
+    pythonCommand: 'python3 main.py --inputDir [--inputDir] --outputDir [--outputDir]',
     templateNames: []
   })
   const [templateInput, setTemplateInput] = useState('')
@@ -28,7 +28,7 @@ export function Settings(): JSX.Element {
           inputDir: data.inputDir || '',
           outputDir: data.outputDir || '',
           templatesDir: data.templatesDir || '',
-          pythonCommand: data.pythonCommand || 'python3 main.py',
+          pythonCommand: data.pythonCommand || 'python3 main.py --inputDir [--inputDir] --outputDir [--outputDir]',
           templateNames: data.templateNames || []
         })
         setTemplateInput((data.templateNames || []).join(', '))

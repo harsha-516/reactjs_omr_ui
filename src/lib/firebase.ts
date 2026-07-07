@@ -1,6 +1,18 @@
 import { initializeApp } from 'firebase/app'
 import { getAuth, GoogleAuthProvider } from 'firebase/auth'
-import { get, set } from 'idb-keyval'
+import { 
+  getFirestore, 
+  doc, 
+  getDoc, 
+  setDoc, 
+  addDoc, 
+  collection, 
+  query, 
+  where, 
+  getDocs, 
+  updateDoc, 
+  deleteDoc 
+} from 'firebase/firestore'
 import { SettingsData, TestData } from '../types'
 
 // Use placeholder or environment variables
@@ -16,45 +28,54 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig)
 export const auth = getAuth(app)
 export const googleProvider = new GoogleAuthProvider()
+export const db = getFirestore(app)
 
-// Setup settings schema methods (IndexedDB)
+// Setup settings schema methods (Firestore)
 export async function getSettings(userId: string): Promise<SettingsData | null> {
-  const data = await get(`settings_${userId}`)
-  return data || null
+  const docRef = doc(db, 'settings', userId)
+  const docSnap = await getDoc(docRef)
+  if (docSnap.exists()) {
+    return docSnap.data() as SettingsData
+  }
+  return null
 }
 
 export async function saveSettings(userId: string, data: SettingsData): Promise<void> {
-  const current = await getSettings(userId) || {}
-  await set(`settings_${userId}`, {
-    ...current,
+  const docRef = doc(db, 'settings', userId)
+  await setDoc(docRef, {
     ...data,
     updatedAt: new Date().toISOString()
-  })
+  }, { merge: true })
 }
 
-// Setup Tests schema methods (IndexedDB)
+// Setup Tests schema methods (Firestore)
 export async function createTest(
   userId: string,
   data: Omit<TestData, 'userId' | 'status' | 'pdfPages' | 'csvData'>
 ): Promise<string> {
-  const tests: TestData[] = (await get(`tests_${userId}`)) || []
-  const newTest: TestData = {
+  const testsCol = collection(db, 'tests')
+  const docRef = await addDoc(testsCol, {
     ...data,
-    id: Date.now().toString(), // Generate a simple ID
     userId,
     status: 'draft',
     pdfPages: 0,
     csvData: null,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
-  }
-  tests.push(newTest)
-  await set(`tests_${userId}`, tests)
-  return newTest.id!
+  })
+  return docRef.id
 }
 
 export async function getTests(userId: string): Promise<TestData[]> {
-  const tests: TestData[] = (await get(`tests_${userId}`)) || []
+  const testsCol = collection(db, 'tests')
+  const q = query(testsCol, where('userId', '==', userId))
+  const snapshot = await getDocs(q)
+  
+  const tests: TestData[] = []
+  snapshot.forEach((doc) => {
+    tests.push({ id: doc.id, ...doc.data() } as TestData)
+  })
+
   // Sort descending by createdAt
   return tests.sort((a, b) => {
     return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
@@ -62,21 +83,23 @@ export async function getTests(userId: string): Promise<TestData[]> {
 }
 
 export async function getTest(userId: string, id: string): Promise<TestData | null> {
-  const tests: TestData[] = (await get(`tests_${userId}`)) || []
-  return tests.find(t => t.id === id) || null
+  const docRef = doc(db, 'tests', id)
+  const docSnap = await getDoc(docRef)
+  if (docSnap.exists() && docSnap.data().userId === userId) {
+    return { id: docSnap.id, ...docSnap.data() } as TestData
+  }
+  return null
 }
 
 export async function updateTest(userId: string, id: string, data: Partial<TestData>): Promise<void> {
-  const tests: TestData[] = (await get(`tests_${userId}`)) || []
-  const index = tests.findIndex(t => t.id === id)
-  if (index !== -1) {
-    tests[index] = { ...tests[index], ...data, updatedAt: new Date().toISOString() }
-    await set(`tests_${userId}`, tests)
-  }
+  const docRef = doc(db, 'tests', id)
+  await updateDoc(docRef, {
+    ...data,
+    updatedAt: new Date().toISOString()
+  })
 }
 
 export async function deleteTest(userId: string, id: string): Promise<void> {
-  const tests: TestData[] = (await get(`tests_${userId}`)) || []
-  const filtered = tests.filter(t => t.id !== id)
-  await set(`tests_${userId}`, filtered)
+  const docRef = doc(db, 'tests', id)
+  await deleteDoc(docRef)
 }

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, JSX, useCallback } from 'react'
+import { useState, useEffect, useRef, JSX, useCallback, useMemo } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
@@ -27,6 +27,8 @@ export function TestDetail(): JSX.Element {
   const [csvData, setCsvData] = useState<Record<string, string | number>[]>([])
   const [pythonCmd, setPythonCmd] = useState<string>('')
   const [copied, setCopied] = useState(false)
+  const [isPushing, setIsPushing] = useState(false)
+  const [hasPushed, setHasPushed] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -39,7 +41,15 @@ export function TestDetail(): JSX.Element {
       setSettings(settingsData)
       if (testData?.status === 'completed' && testData.csvData) {
         setCsvData(testData.csvData)
+        setHasPushed(true)
         setStep('complete')
+      } else if (testData?.pdfPages && testData.pdfPages > 0) {
+        setPagesCount(testData.pdfPages)
+        const cmd = settingsData?.pythonCommand
+          ?.replace('[--inputDir]', `"${testData.inputDir}"`)
+          ?.replace('[--outputDir]', `"${testData.outputDir}"`) || ''
+        setPythonCmd(cmd)
+        setStep('running')
       }
     } catch (err) {
       console.error(err)
@@ -89,6 +99,8 @@ export function TestDetail(): JSX.Element {
 
     setStep('converting')
     try {
+      const arrayBuffer = await file.arrayBuffer()
+
       const inputHandle = await getDirectoryHandle('dir_handle_inputDir')
       const outputHandle = await getDirectoryHandle('dir_handle_outputDir')
       const templatesHandle = await getDirectoryHandle('dir_handle_templatesDir')
@@ -97,24 +109,30 @@ export function TestDetail(): JSX.Element {
         throw new Error('Please select all directories in Settings first.')
       }
 
-      // Clear directories
+      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
+      const numPages = pdf.numPages
+      setPagesCount(numPages)
+
+      // Clear input and output directories for fresh run
       await clearDirectory(inputHandle)
       await clearDirectory(outputHandle)
 
       // Copy template files to input dir
       if (test.templateFolder) {
-        try {
-          const specificTemplateHandle = await templatesHandle.getDirectoryHandle(test.templateFolder)
-          await copyDirectoryContents(specificTemplateHandle, inputHandle)
-        } catch (err) {
-          console.warn("Template folder not found or could not copy:", err)
-        }
+        const specificTemplateHandle = await templatesHandle.getDirectoryHandle(test.templateFolder)
+        await copyDirectoryContents(specificTemplateHandle, inputHandle, ['input', 'output'])
       }
 
-      const arrayBuffer = await file.arrayBuffer()
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
-      const numPages = pdf.numPages
-      setPagesCount(numPages)
+      // Ensure a dummy answer_key.csv exists so the Python script doesn't crash on validation
+      // when the user is trying to run the two-step answer key generation workflow.
+      try {
+        await inputHandle.getFileHandle('answer_key.csv')
+      } catch (e) {
+        const dummyKeyHandle = await inputHandle.getFileHandle('answer_key.csv', { create: true })
+        const writable = await dummyKeyHandle.createWritable()
+        await writable.write("") 
+        await writable.close()
+      }
 
       for (let i = 1; i <= numPages; i++) {
         const page = await pdf.getPage(i)
@@ -128,7 +146,8 @@ export function TestDetail(): JSX.Element {
         // @ts-expect-error pdfjs-dist types mismatch with canvasContext
         await page.render({ canvasContext: context, viewport }).promise
         const base64Data = canvas.toDataURL('image/png')
-        await saveBase64ToImage(inputHandle, `page_${i}.png`, base64Data)
+        const safeTestName = test.name.replace(/[^a-zA-Z0-9_-]/g, '_')
+        await saveBase64ToImage(inputHandle, `${safeTestName}_page_${i}.png`, base64Data)
       }
 
       await updateTest(user.uid, id!, { pdfPages: numPages })
@@ -157,22 +176,177 @@ export function TestDetail(): JSX.Element {
     setTimeout(() => setCopied(false), 2000)
   }
 
+  async function handleGenerateAnswerKey(): Promise<void> {
+    try {
+      const outputHandle = await getDirectoryHandle('dir_handle_outputDir')
+      const inputHandle = await getDirectoryHandle('dir_handle_inputDir')
+      if (!outputHandle || !inputHandle) throw new Error('Folders not configured.')
+      if (!(await verifyPermission(outputHandle, false))) throw new Error('Permission denied to read output folder.')
+      if (!(await verifyPermission(inputHandle, true))) throw new Error('Permission denied to write to input folder.')
+
+      let resultsFile: File | null = null
+      try {
+        const resultsDir = await outputHandle.getDirectoryHandle('Results')
+        // @ts-expect-error values() async iterator
+        for await (const entry of resultsDir.values()) {
+          if (entry.kind === 'file' && entry.name.endsWith('.csv') && entry.name.startsWith('Results')) {
+            resultsFile = await (entry as FileSystemFileHandle).getFile()
+            break
+          }
+        }
+      } catch (e) {
+        console.warn("Could not find Results directory or CSV", e)
+      }
+
+      if (!resultsFile) {
+        throw new Error('Results.csv not found. Did you run the Python script yet?')
+      }
+
+      Papa.parse<Record<string, string | number>>(resultsFile, {
+        header: true,
+        skipEmptyLines: true,
+        complete: async (results) => {
+          // Find the row corresponding to page_1
+          // Find the row corresponding to page_1 for this specific test
+          const safeTestName = test.name.replace(/[^a-zA-Z0-9_-]/g, '_')
+          const page1Row = results.data.find((row) => {
+            return Object.values(row).some(
+              (val) => typeof val === 'string' && val.includes(`${safeTestName}_page_1`)
+            )
+          })
+
+          if (!page1Row) {
+            addToast('Could not find data for page_1 in the python results.', 'error')
+            return
+          }
+
+          // OMRChecker expects a 2-column CSV (question, answer) with NO headers.
+          // We must filter out internal tracking columns from the Results.
+          const ignoredKeys = ['file_id', 'input_path', 'output_path', 'score', 'image_name', 'Roll_no']
+          const csvData = Object.entries(page1Row)
+            .filter(([key, value]) => !ignoredKeys.includes(key) && value !== '' && value !== null && value !== undefined)
+            .map(([key, value]) => [key, value])
+
+          // Generate CSV string without headers
+          const csvString = Papa.unparse(csvData, { header: false })
+
+          // Write to answer_key.csv in the INPUT directory
+          const fileHandle = await inputHandle.getFileHandle('answer_key.csv', { create: true })
+          const writable = await fileHandle.createWritable()
+          await writable.write(csvString)
+          await writable.close()
+          
+          // Removed clearDirectory(outputHandle) to keep old results.
+          // The duplicates will be removed in handleReadCsv physically.
+
+          addToast('Answer key successfully created! Please re-run the Python command.', 'success')
+        },
+        error: (err: Error) => {
+          addToast('Error reading Python results: ' + err.message, 'error')
+        }
+      })
+    } catch (err: unknown) {
+      console.error(err)
+      addToast('Error generating answer key: ' + (err instanceof Error ? err.message : String(err)), 'error')
+    }
+  }
+
   async function handleReadCsv(): Promise<void> {
     try {
       const outputHandle = await getDirectoryHandle('dir_handle_outputDir')
       if (!outputHandle) throw new Error('No output folder selected in Settings.')
-      if (!(await verifyPermission(outputHandle, false))) throw new Error('Permission denied to read output folder.')
+      if (!(await verifyPermission(outputHandle, true))) throw new Error('Permission denied to read/write output folder.')
       
-      const file = await readFirstCsvFile(outputHandle)
-      if (!file) throw new Error('No CSV file found in output directory.')
+      let file: File | null = null;
+      let csvFileHandle: FileSystemFileHandle | null = null;
+      try {
+        const resultsDir = await outputHandle.getDirectoryHandle('Results')
+        // @ts-expect-error values() async iterator
+        for await (const entry of resultsDir.values()) {
+          if (entry.kind === 'file' && entry.name.endsWith('.csv') && entry.name.startsWith('Results')) {
+            csvFileHandle = entry as FileSystemFileHandle
+            file = await csvFileHandle.getFile()
+            break
+          }
+        }
+      } catch (e) {
+        console.warn("Could not find Results directory or CSV", e)
+      }
+
+      if (!file) throw new Error('No Results CSV file found in output/Results directory.')
       
       Papa.parse<Record<string, string | number>>(file, {
         header: true,
         skipEmptyLines: true,
         complete: async (results) => {
-          const rows = results.data
+          let rows = results.data
+          const safeTestName = test.name.replace(/[^a-zA-Z0-9_-]/g, '_')
+
+          // Deduplicate rows AND filter for current test only
+          const rowMap = new Map<string, Record<string, string | number>>()
+          for (const row of rows) {
+            const fileId = String(row.file_id || row.image_name || '')
+            if (fileId && fileId.includes(`${safeTestName}_page_`)) {
+              rowMap.set(fileId, row)
+            }
+          }
+          rows = Array.from(rowMap.values())
+
+          // Separate the answer key row (page_1) from student rows
+          const isPage1 = (row: Record<string, string | number>) => 
+            Object.values(row).some(val => typeof val === 'string' && val.includes(`${safeTestName}_page_1.png`))
+          
+          const keyRows = rows.filter(isPage1)
+          const studentRows = rows.filter(row => !isPage1(row))
+          
+          // Sort student rows by score descending
+          studentRows.sort((a, b) => {
+            const scoreA = parseFloat(String(a.score)) || 0
+            const scoreB = parseFloat(String(b.score)) || 0
+            return scoreB - scoreA
+          })
+          
+          // Assign ranks
+          let currentRank = 1
+          let previousScore: number | null = null
+          let rankCounter = 1
+
+          const rankedStudentRows = studentRows.map((row) => {
+            const currentScore = parseFloat(String(row.score)) || 0
+            if (previousScore !== currentScore) {
+              currentRank = rankCounter
+            }
+            previousScore = currentScore
+            rankCounter++
+            
+            return { Rank: currentRank, ...row }
+          })
+          
+          const rankedKeyRows = keyRows.map(row => ({ Rank: 'Key', ...row }))
+          
+          // Combine back, with keys at the top
+          rows = [...rankedKeyRows, ...rankedStudentRows]
+
+          // Write the deduplicated rows to [test-name]_result.csv physically
+          const csvString = Papa.unparse(rows)
+          const resultsDir = await outputHandle.getDirectoryHandle('Results', { create: true })
+          const newFileHandle = await resultsDir.getFileHandle(`${safeTestName}_result.csv`, { create: true })
+          const writable = await newFileHandle.createWritable()
+          await writable.write(csvString)
+          await writable.close()
+
+          // Delete the original Results.csv so it doesn't cause duplicates in future runs
+          if (csvFileHandle) {
+            try {
+              const resultsDir = await outputHandle.getDirectoryHandle('Results')
+              await resultsDir.removeEntry(csvFileHandle.name)
+            } catch (e) {
+              console.warn("Could not delete original Results.csv", e)
+            }
+          }
+
           setCsvData(rows)
-          await updateTest(user.uid, id!, { csvData: rows, status: 'completed' })
+          setHasPushed(false)
           setStep('complete')
           addToast(`CSV loaded automatically: ${rows.length} rows`, 'success')
         },
@@ -185,6 +359,52 @@ export function TestDetail(): JSX.Element {
       addToast('Error reading CSV: ' + (err instanceof Error ? err.message : String(err)), 'error')
     }
   }
+
+  const handleDownloadCsv = () => {
+    if (csvData.length === 0) return
+    const csvString = Papa.unparse(csvData)
+    const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', `results_${test?.name || 'test'}.csv`)
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+  }
+
+  const handlePushToFirestore = async () => {
+    if (!user || !id || csvData.length === 0) return
+    setIsPushing(true)
+    try {
+      await updateTest(user.uid, id, { csvData: csvData, status: 'completed' })
+      setHasPushed(true)
+      addToast('Data successfully pushed to Firestore!', 'success')
+    } catch (err: unknown) {
+      console.error(err)
+      addToast('Error pushing to Firestore: ' + (err instanceof Error ? err.message : String(err)), 'error')
+    } finally {
+      setIsPushing(false)
+    }
+  }
+
+  const columns = useMemo(() => {
+    if (!csvData || csvData.length === 0) return []
+    const keys = Object.keys(csvData[0])
+    const priority = ['Rank', 'file_id', 'image_name', 'score', 'Roll_no']
+    return keys.sort((a, b) => {
+      const idxA = priority.indexOf(a)
+      const idxB = priority.indexOf(b)
+      if (idxA !== -1 && idxB !== -1) return idxA - idxB
+      if (idxA !== -1) return -1
+      if (idxB !== -1) return 1
+      const qA = a.match(/^q(\d+)$/i)
+      const qB = b.match(/^q(\d+)$/i)
+      if (qA && qB) return parseInt(qA[1], 10) - parseInt(qB[1], 10)
+      return a.localeCompare(b)
+    })
+  }, [csvData])
 
   if (loading || !test)
     return <div className="flex items-center justify-center py-20 text-gray-500">Loading...</div>
@@ -204,6 +424,13 @@ export function TestDetail(): JSX.Element {
       </div>
 
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-6 mb-6">
+        <input
+          type="file"
+          accept="application/pdf"
+          className="hidden"
+          ref={fileInputRef}
+          onChange={handleFileSelect}
+        />
         {/* Step 1: Upload PDF */}
         {step === 'upload' && (
           <div className="text-center py-12">
@@ -214,13 +441,6 @@ export function TestDetail(): JSX.Element {
             >
               Select PDF File
             </button>
-            <input
-              type="file"
-              accept="application/pdf"
-              className="hidden"
-              ref={fileInputRef}
-              onChange={handleFileSelect}
-            />
           </div>
         )}
 
@@ -266,13 +486,28 @@ export function TestDetail(): JSX.Element {
 
             <div className="text-center pt-4 border-t border-gray-100">
               <p className="text-sm text-gray-600 mb-3">
-                After running the command, click below to read the generated CSV automatically:
+                Need an Answer Key? Generate it from Page 1's raw results:
+              </p>
+              <button
+                onClick={handleGenerateAnswerKey}
+                className="px-6 py-2 bg-amber-500 text-white rounded-lg font-medium hover:bg-amber-600"
+              >
+                1. Generate Answer Key (Requires running python first)
+              </button>
+              <p className="text-xs text-amber-600 mt-2">
+                Run the Python command, click this button to fix the answer key, then run Python again.
+              </p>
+            </div>
+
+            <div className="text-center pt-4 border-t border-gray-100 mt-4">
+              <p className="text-sm text-gray-600 mb-3">
+                After final grading, read the output CSV:
               </p>
               <button
                 onClick={handleReadCsv}
                 className="px-6 py-3 bg-emerald-600 text-white rounded-lg font-medium hover:bg-emerald-700"
               >
-                Read Results from Output Folder
+                2. Read Final Results from Output Folder
               </button>
             </div>
           </div>
@@ -283,8 +518,26 @@ export function TestDetail(): JSX.Element {
           <div>
             <div className="flex justify-between items-center mb-4">
               <h3 className="text-lg font-medium text-gray-800">Results ({csvData.length} rows)</h3>
-              <div className="bg-green-50 px-3 py-1 rounded-full text-green-700 text-sm font-medium">
-                Saved to Local Storage
+              <div className="flex items-center gap-4">
+                <button
+                  onClick={handleDownloadCsv}
+                  className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700"
+                >
+                  Download CSV
+                </button>
+                {!hasPushed ? (
+                  <button
+                    onClick={handlePushToFirestore}
+                    disabled={isPushing}
+                    className={`px-4 py-2 text-white rounded-lg text-sm font-medium ${isPushing ? 'bg-gray-400' : 'bg-green-600 hover:bg-green-700'}`}
+                  >
+                    {isPushing ? 'Pushing...' : 'Push to Firestore'}
+                  </button>
+                ) : (
+                  <div className="bg-green-50 px-3 py-1 rounded-full text-green-700 text-sm font-medium">
+                    Saved to Firestore
+                  </div>
+                )}
               </div>
             </div>
 
@@ -292,20 +545,19 @@ export function TestDetail(): JSX.Element {
               <table className="w-full text-sm text-left">
                 <thead className="bg-gray-50 sticky top-0">
                   <tr>
-                    {csvData.length > 0 &&
-                      Object.keys(csvData[0]).map((k) => (
-                        <th key={k} className="px-4 py-2 font-medium text-gray-600">
-                          {k}
-                        </th>
-                      ))}
+                    {columns.map((k) => (
+                      <th key={k} className="px-4 py-2 font-medium text-gray-600">
+                        {k}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {csvData.map((row, i) => (
                     <tr key={i} className="hover:bg-gray-50">
-                      {Object.values(row).map((val, j) => (
+                      {columns.map((k, j) => (
                         <td key={j} className="px-4 py-2">
-                          {val}
+                          {row[k]}
                         </td>
                       ))}
                     </tr>

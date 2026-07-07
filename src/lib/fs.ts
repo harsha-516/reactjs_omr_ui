@@ -38,21 +38,43 @@ export async function clearDirectory(dirHandle: FileSystemDirectoryHandle): Prom
 
 export async function copyDirectoryContents(
   src: FileSystemDirectoryHandle,
-  dest: FileSystemDirectoryHandle
+  dest: FileSystemDirectoryHandle,
+  ignoreNames: string[] = [],
+  originalDest?: FileSystemDirectoryHandle
 ): Promise<void> {
+  const skipDest = originalDest || dest;
+  
   // @ts-expect-error values() async iterator
   for await (const entry of src.values()) {
+    if (ignoreNames.includes(entry.name)) {
+      continue
+    }
+
     if (entry.kind === 'file') {
       const fileHandle = entry as FileSystemFileHandle
       const file = await fileHandle.getFile()
+      
+      // Read as ArrayBuffer to avoid InvalidStateError when writing
+      const arrayBuffer = await file.arrayBuffer()
+      
       const newFileHandle = await dest.getFileHandle(entry.name, { create: true })
       const writable = await newFileHandle.createWritable()
-      await writable.write(file)
+      await writable.write(arrayBuffer)
       await writable.close()
     } else if (entry.kind === 'directory') {
       const dirHandle = entry as FileSystemDirectoryHandle
+      
+      // Prevent infinite recursion if the destination directory is inside the source directory
+      try {
+        if (await dirHandle.isSameEntry(skipDest)) {
+          continue;
+        }
+      } catch (e) {
+        // Fallback if isSameEntry is unavailable
+      }
+
       const newDirHandle = await dest.getDirectoryHandle(entry.name, { create: true })
-      await copyDirectoryContents(dirHandle, newDirHandle)
+      await copyDirectoryContents(dirHandle, newDirHandle, ignoreNames, skipDest)
     }
   }
 }

@@ -4,3 +4,7 @@ dist
 .eslintcache
 *.log*
 .env
+inputs/
+outputs/
+__pycache__/
+OMR_Templates/
