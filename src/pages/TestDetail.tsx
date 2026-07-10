@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, JSX, useCallback, useMemo } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
-import { getTest, updateTest, getSettings } from '../lib/firebase'
+import { getTest, updateTest, getSettings, publishTestResults, SubjectRange } from '../lib/firebase'
 import { getDirectoryHandle, verifyPermission, clearDirectory, copyDirectoryContents, saveBase64ToImage, readFirstCsvFile } from '../lib/fs'
 import { TestData, SettingsData } from '../types'
 import * as pdfjsLib from 'pdfjs-dist'
@@ -29,6 +29,7 @@ export function TestDetail(): JSX.Element {
   const [copied, setCopied] = useState(false)
   const [isPushing, setIsPushing] = useState(false)
   const [hasPushed, setHasPushed] = useState(false)
+  const [subjectRanges, setSubjectRanges] = useState<SubjectRange[]>([{ name: '', from: 1, to: 1 }])
 
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -376,11 +377,18 @@ export function TestDetail(): JSX.Element {
 
   const handlePushToFirestore = async () => {
     if (!user || !id || csvData.length === 0) return
+    const cleanRanges = subjectRanges
+      .map(r => ({ name: r.name.trim(), from: Number(r.from), to: Number(r.to) }))
+      .filter(r => r.name && r.from > 0 && r.to >= r.from)
+    if (cleanRanges.length === 0) {
+      addToast('Add at least one subject with a valid question range before pushing.', 'error')
+      return
+    }
     setIsPushing(true)
     try {
-      await updateTest(user.uid, id, { csvData: csvData, status: 'completed' })
+      const { studentsProcessed } = await publishTestResults(id, test.name, csvData, cleanRanges)
       setHasPushed(true)
-      addToast('Data successfully pushed to Firestore!', 'success')
+      addToast(`Pushed test + ${studentsProcessed} student result(s) to Firestore!`, 'success')
     } catch (err: unknown) {
       console.error(err)
       addToast('Error pushing to Firestore: ' + (err instanceof Error ? err.message : String(err)), 'error')
@@ -405,6 +413,27 @@ export function TestDetail(): JSX.Element {
       return a.localeCompare(b)
     })
   }, [csvData])
+
+  const maxQuestion = useMemo(() => {
+    let max = 0
+    for (const col of columns) {
+      const m = col.match(/^q(\d+)$/i)
+      if (m) max = Math.max(max, parseInt(m[1], 10))
+    }
+    return max
+  }, [columns])
+
+  const addSubjectRange = () => {
+    setSubjectRanges(prev => [...prev, { name: '', from: 1, to: 1 }])
+  }
+
+  const removeSubjectRange = (index: number) => {
+    setSubjectRanges(prev => prev.filter((_, i) => i !== index))
+  }
+
+  const updateSubjectRange = (index: number, patch: Partial<SubjectRange>) => {
+    setSubjectRanges(prev => prev.map((r, i) => (i === index ? { ...r, ...patch } : r)))
+  }
 
   if (loading || !test)
     return <div className="flex items-center justify-center py-20 text-gray-500">Loading...</div>
@@ -516,6 +545,59 @@ export function TestDetail(): JSX.Element {
         {/* Step 4: Complete — show CSV table */}
         {step === 'complete' && (
           <div>
+            {!hasPushed && (
+              <div className="mb-6 bg-gray-50 border border-gray-200 rounded-lg p-4">
+                <h4 className="text-sm font-semibold text-gray-800 mb-1">Subjects & question ranges</h4>
+                <p className="text-xs text-gray-500 mb-3">
+                  {maxQuestion > 0
+                    ? `This test has ${maxQuestion} questions (q1–q${maxQuestion}). Assign each question range to a subject before pushing.`
+                    : 'Define the subject name and question range for each section of this test.'}
+                </p>
+                <div className="space-y-2">
+                  {subjectRanges.map((r, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Subject (e.g. Mathematics)"
+                        value={r.name}
+                        onChange={e => updateSubjectRange(i, { name: e.target.value })}
+                        className="flex-1 px-3 py-1.5 border border-gray-300 rounded-md text-sm"
+                      />
+                      <span className="text-xs text-gray-500">Q</span>
+                      <input
+                        type="number"
+                        min={1}
+                        value={r.from}
+                        onChange={e => updateSubjectRange(i, { from: parseInt(e.target.value, 10) || 1 })}
+                        className="w-20 px-2 py-1.5 border border-gray-300 rounded-md text-sm"
+                      />
+                      <span className="text-xs text-gray-500">to</span>
+                      <input
+                        type="number"
+                        min={1}
+                        value={r.to}
+                        onChange={e => updateSubjectRange(i, { to: parseInt(e.target.value, 10) || 1 })}
+                        className="w-20 px-2 py-1.5 border border-gray-300 rounded-md text-sm"
+                      />
+                      <button
+                        onClick={() => removeSubjectRange(i)}
+                        className="text-red-500 hover:text-red-700 text-sm px-2"
+                        title="Remove"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <button
+                  onClick={addSubjectRange}
+                  className="mt-3 text-sm text-blue-600 hover:text-blue-800 font-medium"
+                >
+                  + Add subject
+                </button>
+              </div>
+            )}
+
             <div className="flex justify-between items-center mb-4">
               <h3 className="text-lg font-medium text-gray-800">Results ({csvData.length} rows)</h3>
               <div className="flex items-center gap-4">

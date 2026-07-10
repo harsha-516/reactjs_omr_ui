@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/env.d.ts","./src/main.tsx","./src/contexts/authcontext.tsx","./src/contexts/toastcontext.tsx","./src/lib/firebase.ts","./src/lib/fs.ts","./src/pages/dashboard.tsx","./src/pages/login.tsx","./src/pages/settings.tsx","./src/pages/testdetail.tsx","./src/types/index.ts"],"errors":true,"version":"5.9.3"}
